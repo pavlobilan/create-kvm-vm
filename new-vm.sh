@@ -15,9 +15,10 @@
 # - on host shutdown guests are shut down, not saved (host-wide libvirt-guests setting, changed on request);
 # - optional ISO attached as the first boot device: the latest Debian netinst (downloaded only if it is
 #   not in ISO_DIR yet or its SHA256 does not match) or any other ISO file;
-# - unattended Debian install: an image built once from the netinst with a preseed (rebuilt only for a new
-#   Debian version or new settings); the installer asks only the hostname, domain, user name and password,
-#   the first disk becomes the system disk (LVM), the other disks are left untouched;
+# - unattended Debian install: hostname, domain, user name and password are asked here; an install image
+#   with these answers is built from the netinst into the VM folder; the installer runs without questions
+#   and can be watched in this terminal (serial console); the first disk becomes the system disk (LVM),
+#   the other disks are left untouched;
 # - optional start of the VM at the end (default Yes).
 #
 # Run as root:  sudo bash new-vm.sh
@@ -289,9 +290,15 @@ get_debian_iso() {
   ISO=$file
 }
 
-# Answers for the unattended Debian installation in a VM. The installer asks only the hostname, domain,
-# user name and password; the first disk of the VM becomes the system disk, the other disks are left untouched.
+# Answers for the unattended Debian installation in a VM: hostname, domain, user and password hash come from
+# the questions in this script. The first disk of the VM becomes the system disk; it is partitioned without
+# confirmation only if it is empty, otherwise the installer asks. The other disks are left untouched.
 write_preseed() {
+  printf 'd-i netcfg/get_hostname string %s\n' "$INST_HOST"
+  printf 'd-i netcfg/hostname string %s\n' "$INST_HOST"
+  printf 'd-i netcfg/get_domain string %s\n' "$INST_DOMAIN"
+  printf 'd-i passwd/username string %s\n' "$INST_USER"
+  printf 'd-i passwd/user-password-crypted password %s\n' "$INST_HASH"
   cat <<'EOF'
 #### Language, country, keyboard
 d-i debian-installer/language string en
@@ -300,10 +307,8 @@ d-i debian-installer/locale string en_US.UTF-8
 d-i localechooser/supported-locales multiselect en_US.UTF-8
 d-i keyboard-configuration/xkb-keymap select us
 
-#### Network via DHCP; the hostname and domain are asked, with debian offered as the default hostname
+#### Network via DHCP; hostname and domain are set above
 d-i netcfg/choose_interface select auto
-d-i netcfg/get_hostname string debian
-d-i netcfg/get_hostname seen false
 d-i hw-detect/load_firmware boolean true
 
 #### Package mirror
@@ -322,21 +327,20 @@ d-i clock-setup/utc boolean true
 d-i time/zone string Europe/Kyiv
 d-i clock-setup/ntp boolean true
 
-#### System disk: the first disk of the VM (vda/sda); set right before partitioning, when the disks are detected
-d-i partman/early_command string d=$(list-devices disk | head -n1); debconf-set partman-auto/disk "$d"; debconf-set grub-installer/bootdev "$d"
-
-#### Partitioning: LVM on the whole system disk without confirmations
+#### Partitioning: LVM on the whole system disk
 d-i partman-auto/method string lvm
 d-i partman-auto-lvm/guided_size string max
 d-i partman-auto/choose_recipe select atomic
-d-i partman-lvm/device_remove_lvm boolean true
-d-i partman-md/device_remove_md boolean true
-d-i partman-lvm/confirm boolean true
-d-i partman-lvm/confirm_nooverwrite boolean true
-d-i partman-partitioning/confirm_write_new_label boolean true
-d-i partman/choose_partition select finish
-d-i partman/confirm boolean true
-d-i partman/confirm_nooverwrite boolean true
+
+#### System disk: the first disk of the VM (vda/sda), chosen right before partitioning, when the disks are detected.
+#### Disk choice and confirmations are answered only if the disk has no partitions; a disk with data is never
+#### erased without a question, even if the VM boots the install image again later.
+d-i partman/early_command string \
+  d=$(list-devices disk | head -n1); \
+  printf 'd-i grub-installer/bootdev string %s\n' "$d" | debconf-set-selections; \
+  if ! list-devices partition | grep -q "^$d"; then \
+    printf 'd-i partman-auto/disk string %s\nd-i partman-partitioning/confirm_write_new_label boolean true\nd-i partman/choose_partition select finish\nd-i partman/confirm boolean true\nd-i partman/confirm_nooverwrite boolean true\nd-i partman-lvm/confirm boolean true\nd-i partman-lvm/confirm_nooverwrite boolean true\n' "$d" | debconf-set-selections; \
+  fi
 
 #### Packages
 d-i apt-setup/cdrom/set-first boolean false
@@ -367,58 +371,85 @@ d-i finish-install/reboot_in_progress note
 EOF
 }
 
-# Builds <debian-version>-vm-<hash>.iso from the netinst in $ISO: preseed added to the installer initrd,
-# boot menu reduced to "Install" waiting for Enter. The hash changes when these functions change,
-# so the image is rebuilt only for a new Debian version or new settings.
+# Builds the install image of this VM ($ISO) from the netinst ($NETINST): preseed with this VM's answers added
+# to the installer initrd, boot menu reduced to "Install" that starts after 5 s, installer on the serial console.
+# The image contains the password hash, so it is readable by root only (libvirt gives QEMU access when the VM starts).
 build_vm_iso() {
-  local src=$ISO hash out work f i
-  need_packages xorriso cpio || return 1
-  hash=$(declare -f write_preseed build_vm_iso | sha256sum | cut -c1-8)
-  out=$ISO_DIR/$(basename "${src%-amd64-netinst.iso}")-vm-$hash.iso
-  if [ -f "$out" ]; then
-    echo "Using the prepared image $out"
-    ISO=$out; return 0
-  fi
-  echo "Preparing the unattended installation image (about a minute)..."
+  local work f i map=()
+  echo "Preparing the install image..."
   work=$(mktemp -d)
   mkdir -p "$work/extra"
   write_preseed > "$work/extra/preseed.cfg"
-  local map=()
   # Preseed appended to the initrd of the text and graphical installers
   for i in install.amd/initrd.gz install.amd/gtk/initrd.gz; do
     f=$work/$(tr / _ <<<"$i")
-    xorriso -osirrox on -indev "$src" -extract "/$i" "$f" &>/dev/null || continue
+    xorriso -osirrox on -indev "$NETINST" -extract "/$i" "$f" &>/dev/null || continue
     chmod u+w "$f"
     (cd "$work/extra" && find . -mindepth 1 | cpio -o -H newc -R 0:0 --quiet | gzip) >> "$f"
     map+=(-map "$f" "/$i")
   done
-  # UEFI boot menu: only "Install", no timeout, language and keyboard answered on the kernel command line
   f=$work/grub.cfg
-  if [ ${#map[@]} -eq 0 ] || ! xorriso -osirrox on -indev "$src" -extract /boot/grub/grub.cfg "$f" &>/dev/null; then
-    rm -rf "$work"; warn "'$src' does not look like a Debian netinst image."; return 1
+  if [ ${#map[@]} -eq 0 ] || ! xorriso -osirrox on -indev "$NETINST" -extract /boot/grub/grub.cfg "$f" &>/dev/null; then
+    rm -rf "$work"; warn "'$NETINST' does not look like a Debian netinst image."; return 1
   fi
   chmod u+w "$f"
+  # Boot menu: only "Install"; the menu is also shown on the serial console
   awk '
     skip { d += gsub(/{/, "{") - gsub(/}/, "}"); if (d <= 0) skip = 0; next }
     /^[[:space:]]*(menuentry|submenu)[[:space:]]/ && $0 !~ /'"'"'Install'"'"'/ {
       d = gsub(/{/, "{") - gsub(/}/, "}"); if (d > 0) skip = 1; next }
     { print }' "$f" > "$f.new" && mv "$f.new" "$f"
-  # nomodeset: the installer keeps the UEFI screen mode; otherwise the virtio-gpu driver switches the screen
-  # to a smaller mode while the installer is running, and its dialogs are cut off on the right.
+  sed -i '1i serial --unit=0 --speed=115200\nterminal_input console serial\nterminal_output console serial' "$f"
+  # Installer on the serial console (the last console= is used), language and keyboard answered.
   # Installer only (before "---"), the installed system is not affected.
-  sed -i "s#\(/install.amd/vmlinuz\)#\1 locale=en_US.UTF-8 keymap=us nomodeset#" "$f"
-  sed -i "/^[[:space:]]*menuentry.*'Install'.*{/a\\    echo 'Loading the installer, please wait...'" "$f"
-  printf '\nset timeout=-1\nset default="Install"\n' >> "$f"
+  sed -i "s#\(/install.amd/vmlinuz\)#\1 locale=en_US.UTF-8 keymap=us console=tty0 console=ttyS0,115200n8#" "$f"
+  printf '\nset timeout=5\nset default="Install"\n' >> "$f"
   map+=(-map "$f" /boot/grub/grub.cfg)
-  if ! xorriso -indev "$src" -outdev "$out.part" "${map[@]}" -boot_image any replay &>/dev/null; then
-    rm -rf "$work" "$out.part"; warn "Building the image failed."; return 1
+  if ! (umask 077; xorriso -indev "$NETINST" -outdev "$ISO.part" "${map[@]}" -boot_image any replay &>/dev/null); then
+    rm -rf "$work" "$ISO.part"; warn "Building the install image failed."; return 1
   fi
   rm -rf "$work"
-  mv -f "$out.part" "$out"; chmod 644 "$out"
-  # Earlier prepared images are no longer needed
-  for f in "$ISO_DIR"/debian-*-vm-*.iso; do [ "$f" = "$out" ] || rm -f "$f"; done
-  echo "Saved $out"
-  ISO=$out
+  mv -f "$ISO.part" "$ISO"; chmod 600 "$ISO"
+}
+
+# Answers for the unattended install, asked here instead of in the VM console
+ask_install_answers() {
+  local def p1 p2
+  def=$(tr '[:upper:]_.' '[:lower:]--' <<<"$VM_NAME")
+  while true; do
+    INST_HOST=$(read_prefilled "  Hostname" "$def")
+    [[ $INST_HOST =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] && break
+    warn "Use lowercase letters, digits and hyphens (not at the start or end), up to 63 characters."
+  done
+  while true; do
+    read -r -p "  Domain (Enter = none): " INST_DOMAIN || eof
+    INST_DOMAIN=$(tr '[:upper:]' '[:lower:]' <<<"${INST_DOMAIN//[[:space:]]/}")
+    [[ -z $INST_DOMAIN || $INST_DOMAIN =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] && break
+    warn "Use lowercase letters, digits, dots and hyphens."
+  done
+  while true; do
+    read -r -p "  User name: " INST_USER || eof
+    INST_USER=${INST_USER//[[:space:]]/}
+    if [[ ! $INST_USER =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
+      warn "Start with a lowercase letter; use lowercase letters, digits, hyphen and underscore, up to 32 characters."
+    elif [ "$INST_USER" = root ]; then
+      warn "root login is disabled; enter another user name."
+    else
+      break
+    fi
+  done
+  while true; do
+    read -r -s -p "  Password (at least 8 characters): " p1 || eof; echo
+    if [ ${#p1} -lt 8 ]; then warn "The password is shorter than 8 characters."; continue; fi
+    read -r -s -p "  Password again: " p2 || eof; echo
+    [ "$p1" = "$p2" ] && break
+    warn "The passwords do not match."
+  done
+  # Only the SHA-512 hash is kept; the password itself is not stored anywhere
+  need_packages openssl || return 1
+  INST_HASH=$(openssl passwd -6 -stdin <<<"$p1")
+  unset p1 p2
+  [ -n "$INST_HASH" ]
 }
 
 # Another ISO file (repeats until the file exists or the field is cleared)
@@ -440,7 +471,7 @@ ISO=""; ISO_MODE=""
 while true; do
   echo "Installation ISO:"
   if [ "$OS_TYPE" = 1 ]; then
-    echo "  [1] Debian, unattended install (asks only hostname, domain, user and password)"
+    echo "  [1] Debian, unattended install (hostname, user and password are asked here)"
     echo "  [2] Debian, standard installer"
     echo "  [3] Another ISO file"
     echo "  [0] None"
@@ -452,7 +483,11 @@ while true; do
     [ "$choice" = 1 ] && choice=3
   fi
   case $choice in
-    1) get_debian_iso && build_vm_iso && { ISO_MODE=unattended; break; } ;;
+    1) if get_debian_iso && need_packages xorriso cpio && ask_install_answers; then
+         NETINST=$ISO; ISO=$VM_DIR/$VM_NAME-install.iso; ISO_MODE=unattended
+         rm -f "$ISO_DIR"/debian-*-vm-*.iso   # shared images of earlier versions of this script
+         break
+       fi ;;
     2) get_debian_iso && break ;;
     3) ask_iso_path && break ;;
     0) ISO=""; break ;;
@@ -460,7 +495,7 @@ while true; do
   ISO=""
 done
 # QEMU runs as libvirt-qemu: the file and its folders must be readable by it
-if [ -n "$ISO" ] && id libvirt-qemu &>/dev/null && ! runuser -u libvirt-qemu -- test -r "$ISO"; then
+if [ -n "$ISO" ] && [ "$ISO_MODE" != unattended ] && id libvirt-qemu &>/dev/null && ! runuser -u libvirt-qemu -- test -r "$ISO"; then
   warn "Warning: '$ISO' is not readable by the libvirt-qemu user; the VM may fail to start."
 fi
 
@@ -523,6 +558,7 @@ for ((i = 0; i < DISK_COUNT; i++)); do
   qemu-img create -q -f qcow2 -o preallocation=metadata "${DISK_PATHS[i]}" "${DISK_SIZES[i]}G" \
     || die "Could not create disk '${DISK_PATHS[i]}'."
 done
+if [ "$ISO_MODE" = unattended ]; then build_vm_iso || die "Could not prepare the install image."; fi
 
 # --- Define the VM (created, not started) ---
 XML=$(virt-install "${ARGS[@]}" 2>&1) || die "virt-install failed: $XML"
@@ -576,6 +612,7 @@ for ((i = 0; i < DISK_COUNT; i++)); do
 done
 if [ "$ISO_MODE" = unattended ]; then
   printf '  %-19s %s\n' "ISO:" "$ISO (unattended Debian install, boots after the disks)"
+  printf '  %-19s %s\n' "Debian install:" "hostname $INST_HOST${INST_DOMAIN:+.$INST_DOMAIN}, user $INST_USER, root login disabled"
 elif [ -n "$ISO" ]; then
   printf '  %-19s %s\n' "ISO:" "$ISO (first boot device)"
 fi
@@ -591,13 +628,27 @@ done
 if [[ $answer == "" || $answer == y || $answer == yes ]]; then
   if out=$(virsh start "$VM_NAME" 2>&1); then
     echo "VM '$VM_NAME' started. Console: Cockpit > Virtual machines > $VM_NAME, or: virsh console $VM_NAME"
-    [ "$ISO_MODE" = unattended ] && echo "In the console press Enter in the boot menu, then enter the hostname, domain, user name and password."
+    if [ "$ISO_MODE" = unattended ]; then
+      echo "The installation starts by itself in about 10 s and takes 5-15 min; the VM then reboots into Debian."
+      echo
+      if read_yes_no "Watch the installation here? (exit: Ctrl+])" y; then
+        virsh console "$VM_NAME"
+        echo
+      fi
+    fi
   else
     echo "${RED}VM '$VM_NAME' was created but could not be started: $out${RESET}"
     exit 1
   fi
 else
   echo "VM '$VM_NAME' was not started."
+fi
+# The install image holds the password hash: remove it once Debian is installed
+if [ "$ISO_MODE" = unattended ]; then
+  ISO_TARGET=$(virsh domblklist "$VM_NAME" | awk -v f="$ISO" '$2 == f {print $1}')
+  echo
+  echo "${YELLOW}After the installation remove the install image (it contains the password hash):${RESET}"
+  echo "  virsh change-media $VM_NAME ${ISO_TARGET:-sda} --eject --config && rm -f $ISO"
 fi
 }
 
