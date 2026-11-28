@@ -341,7 +341,7 @@ d-i apt-setup/cdrom/set-next boolean false
 d-i apt-setup/cdrom/set-failed boolean false
 popularity-contest popularity-contest/participate boolean false
 tasksel tasksel/first multiselect standard, ssh-server
-d-i pkgsel/include string sudo qemu-guest-agent
+d-i pkgsel/include string sudo qemu-guest-agent curl
 d-i pkgsel/upgrade select full-upgrade
 
 #### Boot loader
