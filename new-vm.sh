@@ -332,15 +332,8 @@ d-i partman-auto/method string lvm
 d-i partman-auto-lvm/guided_size string max
 d-i partman-auto/choose_recipe select atomic
 
-#### System disk: the first disk of the VM (vda/sda), chosen right before partitioning, when the disks are detected.
-#### Disk choice and confirmations are answered only if the disk has no partitions; a disk with data is never
-#### erased without a question, even if the VM boots the install image again later.
-d-i partman/early_command string \
-  d=$(list-devices disk | head -n1); \
-  printf 'd-i grub-installer/bootdev string %s\n' "$d" | debconf-set-selections; \
-  if ! list-devices partition | grep -q "^$d"; then \
-    printf 'd-i partman-auto/disk string %s\nd-i partman-partitioning/confirm_write_new_label boolean true\nd-i partman/choose_partition select finish\nd-i partman/confirm boolean true\nd-i partman/confirm_nooverwrite boolean true\nd-i partman-lvm/confirm boolean true\nd-i partman-lvm/confirm_nooverwrite boolean true\n' "$d" | debconf-set-selections; \
-  fi
+#### System disk: the first disk of the VM, chosen by /vm-partman.sh right before partitioning (see write_partman)
+d-i partman/early_command string sh /vm-partman.sh
 
 #### Packages
 d-i apt-setup/cdrom/set-first boolean false
@@ -371,6 +364,45 @@ d-i finish-install/reboot_in_progress note
 EOF
 }
 
+# Runs in the installer right before partitioning, when the disks are detected: the first disk of the VM (vda/sda)
+# becomes the system disk. Disk choice and confirmations are answered only if the disk has no partitions;
+# a disk with data is never erased without a question, even if the VM boots the install image again later.
+# Kept as a separate file: the installer turns "\n" in preseed values into line breaks.
+write_partman() {
+  cat <<'EOF'
+#!/bin/sh
+# Preseed answers from a file (marked as seen, so they are not asked); debconf-set as a fallback
+set_answers() {
+  if command -v debconf-set-selections >/dev/null; then
+    debconf-set-selections /tmp/vm-partman.cfg
+  else
+    while read -r _ q _ v; do debconf-set "$q" "$v"; done < /tmp/vm-partman.cfg
+  fi
+}
+d=$(list-devices disk | head -n1)
+[ -n "$d" ] || exit 0
+echo "d-i grub-installer/bootdev string $d" > /tmp/vm-partman.cfg
+if list-devices partition | grep -q "^$d"; then
+  logger -t vm-partman "$d has partitions, asking before partitioning"
+else
+  logger -t vm-partman "$d is empty, partitioning it without questions"
+  cat >> /tmp/vm-partman.cfg <<SEL
+d-i partman-auto/disk string $d
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-md/device_remove_md boolean true
+d-i partman-lvm/confirm boolean true
+d-i partman-lvm/confirm_nooverwrite boolean true
+SEL
+fi
+set_answers
+exit 0
+EOF
+}
+
 # Builds the install image of this VM ($ISO) from the netinst ($NETINST): preseed with this VM's answers added
 # to the installer initrd, boot menu reduced to "Install" that starts after 5 s, installer on the serial console.
 # The image contains the password hash, so it is readable by root only (libvirt gives QEMU access when the VM starts).
@@ -380,6 +412,8 @@ build_vm_iso() {
   work=$(mktemp -d)
   mkdir -p "$work/extra"
   write_preseed > "$work/extra/preseed.cfg"
+  write_partman > "$work/extra/vm-partman.sh"
+  chmod 755 "$work/extra/vm-partman.sh"
   # Preseed appended to the initrd of the text and graphical installers
   for i in install.amd/initrd.gz install.amd/gtk/initrd.gz; do
     f=$work/$(tr / _ <<<"$i")
