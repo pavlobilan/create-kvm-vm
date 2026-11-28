@@ -20,6 +20,19 @@ At the end the script asks whether to start the VM (Enter = yes).
 
 To always run a reviewed version, replace `main` with a commit hash.
 
+### After the unattended Debian installation
+
+The install image holds the password hash, so remove it once Debian is installed.
+
+Leave the VM console with `Ctrl+]` to return to the host (the prompt shows the host name again). If `Ctrl+]` does not work, you are connected to the VM over SSH: type `exit` and connect to the host. Then run on the host:
+
+```plaintext
+# Detach the install image from the VM and delete it
+virsh change-media <VMName> sda --eject --config && rm -f /var/lib/libvirt/images/<VMName>/<VMName>-install.iso
+```
+
+The script prints this command with the actual VM name and path at the end.
+
 ## new-vm.sh
 
 ### What it configures
